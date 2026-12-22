@@ -14,6 +14,7 @@ import {
 import { toast } from 'sonner';
 import { Candidate } from '@/types';
 import { safeReadJson } from '@/lib/utils';
+import { saveLocalCVFile } from '@/lib/client-store';
 
 interface UploadZoneProps {
   onUploadSuccess: (candidates: Candidate[]) => void;
@@ -73,7 +74,9 @@ export default function UploadZone({ onUploadSuccess, onClose }: UploadZoneProps
           if (!res.ok) throw new Error(data.error || 'Yükleme başarısız.');
 
           if (data.candidate) {
-            createdCandidates.push(data.candidate as Candidate);
+            createdCandidates.push(data.candidate);
+            // Store original binary file in IndexedDB for instant download/preview on stateless hosts
+            await saveLocalCVFile(data.candidate.id, entry.file);
           }
 
           if (data.duplicateOf || data.extractionFailed) {

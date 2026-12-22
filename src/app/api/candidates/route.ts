@@ -4,6 +4,7 @@ import {
   bulkUpdateCandidateStatus,
   createCandidate,
   findCandidateByEmail,
+  getSystemInfo,
   queryCandidatesWithStats,
 } from '@/lib/db';
 import { deleteStoredFile } from '@/lib/storage';
@@ -15,7 +16,12 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url);
     const filters = parseFilterSearchParams(searchParams);
     const { candidates, stats, totalCount } = await queryCandidatesWithStats(filters);
-    return NextResponse.json({ candidates, stats, totalCount });
+    return NextResponse.json({
+      candidates,
+      stats,
+      totalCount,
+      storage: getSystemInfo().storage,
+    });
   } catch (error) {
     console.error('Error in candidates GET:', error);
     return NextResponse.json({ error: 'Adaylar yüklenemedi.' }, { status: 500 });

@@ -18,7 +18,11 @@ import {
   Note,
   SystemInfo,
 } from '@/types';
-import { includesNormalized, sortCandidates } from '@/lib/utils';
+import {
+  computeCandidateStats,
+  filterAndSortCandidates,
+  sortCandidates,
+} from '@/lib/utils';
 import { getConfiguredGeminiModel, isGeminiConfigured } from '@/lib/llm';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -316,6 +320,13 @@ function writeJSON<T>(filename: 'candidates.json' | 'notes.json', data: T[]): vo
 }
 
 function nextId(items: Array<{ id: number }>): number {
+  // In ephemeral serverless runtimes (Vercel without Turso), different Lambda containers
+  // have isolated /tmp stores; sequential 1,2,3 IDs would collide across containers.
+  if (isServerlessRuntime() && !process.env.ATS_STORAGE_DIR) {
+    const candidateId = Date.now() * 1000 + Math.floor(Math.random() * 1000);
+    const maxExisting = items.length === 0 ? 0 : Math.max(...items.map((i) => i.id));
+    return Math.max(candidateId, maxExisting + 1);
+  }
   return items.length === 0 ? 1 : Math.max(...items.map((i) => i.id)) + 1;
 }
 
@@ -324,78 +335,11 @@ function now(): string {
 }
 
 function computeStats(list: Candidate[]): CandidateStats {
-  return {
-    total: list.length,
-    new: list.filter((c) => c.status === 'Yeni').length,
-    reviewed: list.filter((c) => c.status === 'İncelendi').length,
-    interview: list.filter((c) => c.status === 'Görüşme Planlandı').length,
-    offer: list.filter((c) => c.status === 'Teklif Yapıldı').length,
-    rejected: list.filter((c) => c.status === 'Reddedildi').length,
-  };
+  return computeCandidateStats(list);
 }
 
 function applyCandidateFilters(list: Candidate[], params: FilterParams): Candidate[] {
-  let filtered = list;
-
-  if (params.search?.trim()) {
-    const tokens = params.search.trim().split(/\s+/).filter(Boolean);
-    filtered = filtered.filter((c) => {
-      const searchableFields = [
-        c.name,
-        c.email,
-        c.phone,
-        c.location,
-        c.university,
-        c.department,
-        c.last_position,
-        c.last_company,
-        c.summary,
-        c.raw_text,
-        ...c.skills,
-      ];
-      return tokens.every((token) =>
-        searchableFields.some((field) => includesNormalized(field, token))
-      );
-    });
-  }
-
-  if (params.university?.trim()) {
-    filtered = filtered.filter((c) => includesNormalized(c.university, params.university!));
-  }
-
-  if (params.department?.trim()) {
-    filtered = filtered.filter((c) => includesNormalized(c.department, params.department!));
-  }
-
-  if (params.location?.trim()) {
-    filtered = filtered.filter((c) => includesNormalized(c.location, params.location!));
-  }
-
-  if (params.status) {
-    filtered = filtered.filter((c) => c.status === params.status);
-  }
-
-  if (params.min_experience !== undefined && Number.isFinite(params.min_experience)) {
-    filtered = filtered.filter((c) => (c.experience_years ?? 0) >= params.min_experience!);
-  }
-
-  if (params.max_experience !== undefined && Number.isFinite(params.max_experience)) {
-    filtered = filtered.filter((c) => (c.experience_years ?? 0) <= params.max_experience!);
-  }
-
-  if (params.min_rating !== undefined && Number.isFinite(params.min_rating)) {
-    filtered = filtered.filter((c) => (c.rating ?? 0) >= params.min_rating!);
-  }
-
-  if (params.skills && params.skills.length > 0) {
-    filtered = filtered.filter((c) =>
-      params.skills!.every((skill) =>
-        c.skills.some((s) => includesNormalized(s, skill))
-      )
-    );
-  }
-
-  return sortCandidates(filtered, params.sort || 'newest');
+  return filterAndSortCandidates(list, params);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

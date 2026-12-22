@@ -9,10 +9,16 @@ import { toast } from 'sonner';
 interface Props {
   candidateId: number;
   notes: Note[];
+  isEphemeral?: boolean;
   onNotesChange: (notes: Note[]) => void;
 }
 
-export default function NoteEditor({ candidateId, notes, onNotesChange }: Props) {
+export default function NoteEditor({
+  candidateId,
+  notes,
+  isEphemeral = false,
+  onNotesChange,
+}: Props) {
   const [newNote, setNewNote] = useState('');
   const [editId, setEditId] = useState<number | null>(null);
   const [editContent, setEditContent] = useState('');
@@ -22,19 +28,37 @@ export default function NoteEditor({ candidateId, notes, onNotesChange }: Props)
   const [deletingId, setDeletingId] = useState<number | null>(null);
 
   const addNote = async () => {
-    if (!newNote.trim()) return;
+    const trimmed = newNote.trim();
+    if (!trimmed) return;
     setLoading(true);
     try {
       const res = await fetch('/api/notes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ candidate_id: candidateId, content: newNote }),
+        body: JSON.stringify({ candidate_id: candidateId, content: trimmed }),
       });
       const data = await safeReadJson<{ note?: Note }>(res);
-      if (!res.ok || !data.note) throw new Error(data.error || 'Not eklenemedi.');
-      onNotesChange([data.note, ...notes]);
-      setNewNote('');
-      toast.success('Not eklendi');
+      if (res.ok && data.note) {
+        onNotesChange([data.note, ...notes]);
+        setNewNote('');
+        toast.success('Not eklendi');
+        return;
+      }
+      if (isEphemeral && res.status === 404) {
+        const nowIso = new Date().toISOString();
+        const localNote: Note = {
+          id: Date.now() * 1000 + Math.floor(Math.random() * 1000),
+          candidate_id: candidateId,
+          content: trimmed,
+          created_at: nowIso,
+          updated_at: nowIso,
+        };
+        onNotesChange([localNote, ...notes]);
+        setNewNote('');
+        toast.success('Not eklendi');
+        return;
+      }
+      throw new Error(data.error || 'Not eklenemedi.');
     } catch (e) {
       toast.error('Not eklenemedi', { description: e instanceof Error ? e.message : undefined });
     } finally {
@@ -43,19 +67,32 @@ export default function NoteEditor({ candidateId, notes, onNotesChange }: Props)
   };
 
   const saveEdit = async (id: number) => {
-    if (!editContent.trim()) return;
+    const trimmed = editContent.trim();
+    if (!trimmed) return;
     setSavingId(id);
     try {
       const res = await fetch(`/api/notes/${id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: editContent }),
+        body: JSON.stringify({ content: trimmed }),
       });
       const data = await safeReadJson<{ note?: Note }>(res);
-      if (!res.ok || !data.note) throw new Error(data.error || 'Not güncellenemedi.');
-      onNotesChange(notes.map((n) => (n.id === id ? data.note! : n)));
-      setEditId(null);
-      toast.success('Not güncellendi');
+      if (res.ok && data.note) {
+        onNotesChange(notes.map((n) => (n.id === id ? data.note! : n)));
+        setEditId(null);
+        toast.success('Not güncellendi');
+        return;
+      }
+      if (isEphemeral && res.status === 404) {
+        const nowIso = new Date().toISOString();
+        onNotesChange(
+          notes.map((n) => (n.id === id ? { ...n, content: trimmed, updated_at: nowIso } : n))
+        );
+        setEditId(null);
+        toast.success('Not güncellendi');
+        return;
+      }
+      throw new Error(data.error || 'Not güncellenemedi.');
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Not güncellenemedi');
     } finally {
@@ -68,10 +105,13 @@ export default function NoteEditor({ candidateId, notes, onNotesChange }: Props)
     try {
       const res = await fetch(`/api/notes/${id}`, { method: 'DELETE' });
       const data = await safeReadJson(res);
-      if (!res.ok) throw new Error(data.error || 'Not silinemedi.');
-      onNotesChange(notes.filter((n) => n.id !== id));
-      setConfirmDeleteId(null);
-      toast.success('Not silindi');
+      if (res.ok || (isEphemeral && res.status === 404)) {
+        onNotesChange(notes.filter((n) => n.id !== id));
+        setConfirmDeleteId(null);
+        toast.success('Not silindi');
+        return;
+      }
+      throw new Error(data.error || 'Not silinemedi.');
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Not silinemedi');
     } finally {

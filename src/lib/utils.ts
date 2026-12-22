@@ -270,3 +270,82 @@ export async function safeReadJson<T = Record<string, unknown>>(
   }
 }
 
+export function computeCandidateStats(list: Candidate[]): import('@/types').CandidateStats {
+  return {
+    total: list.length,
+    new: list.filter((c) => c.status === 'Yeni').length,
+    reviewed: list.filter((c) => c.status === 'İncelendi').length,
+    interview: list.filter((c) => c.status === 'Görüşme Planlandı').length,
+    offer: list.filter((c) => c.status === 'Teklif Yapıldı').length,
+    rejected: list.filter((c) => c.status === 'Reddedildi').length,
+  };
+}
+
+export function filterAndSortCandidates(
+  list: Candidate[],
+  params: import('@/types').FilterParams
+): Candidate[] {
+  let filtered = list;
+
+  if (params.search?.trim()) {
+    const tokens = params.search.trim().split(/\s+/).filter(Boolean);
+    filtered = filtered.filter((c) => {
+      const searchableFields = [
+        c.name,
+        c.email,
+        c.phone,
+        c.location,
+        c.university,
+        c.department,
+        c.last_position,
+        c.last_company,
+        c.summary,
+        c.raw_text,
+        ...(c.skills || []),
+      ];
+      return tokens.every((token) =>
+        searchableFields.some((field) => includesNormalized(field, token))
+      );
+    });
+  }
+
+  if (params.university?.trim()) {
+    filtered = filtered.filter((c) => includesNormalized(c.university, params.university!));
+  }
+
+  if (params.department?.trim()) {
+    filtered = filtered.filter((c) => includesNormalized(c.department, params.department!));
+  }
+
+  if (params.location?.trim()) {
+    filtered = filtered.filter((c) => includesNormalized(c.location, params.location!));
+  }
+
+  if (params.status) {
+    filtered = filtered.filter((c) => c.status === params.status);
+  }
+
+  if (params.min_experience !== undefined && Number.isFinite(params.min_experience)) {
+    filtered = filtered.filter((c) => (c.experience_years ?? 0) >= params.min_experience!);
+  }
+
+  if (params.max_experience !== undefined && Number.isFinite(params.max_experience)) {
+    filtered = filtered.filter((c) => (c.experience_years ?? 0) <= params.max_experience!);
+  }
+
+  if (params.min_rating !== undefined && Number.isFinite(params.min_rating)) {
+    filtered = filtered.filter((c) => (c.rating ?? 0) >= params.min_rating!);
+  }
+
+  if (params.skills && params.skills.length > 0) {
+    filtered = filtered.filter((c) =>
+      params.skills!.every((skill) =>
+        (c.skills || []).some((s) => includesNormalized(s, skill))
+      )
+    );
+  }
+
+  return sortCandidates(filtered, params.sort || 'newest');
+}
+
+

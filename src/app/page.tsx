@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   Candidate,
   CandidateStats,
@@ -9,7 +9,23 @@ import {
   SortOption,
   SystemInfo,
 } from '@/types';
-import { VALID_STATUSES, safeReadJson } from '@/lib/utils';
+import {
+  VALID_STATUSES,
+  candidatesToCSV,
+  computeCandidateStats,
+  filterAndSortCandidates,
+  safeReadJson,
+} from '@/lib/utils';
+import {
+  addDeletedIds,
+  deleteCachedNotes,
+  deleteLocalCVFiles,
+  loadCachedCandidates,
+  loadDeletedIds,
+  mergeCandidates,
+  saveCachedCandidates,
+  triggerBlobDownload,
+} from '@/lib/client-store';
 import UploadZone from '@/components/UploadZone';
 import CandidateCard from '@/components/CandidateCard';
 import CandidateTable from '@/components/CandidateTable';
@@ -53,8 +69,6 @@ function useDebounce<T>(value: T, delay: number): T {
 }
 
 type ViewMode = 'grid' | 'list' | 'kanban';
-
-const STORAGE_KEY = 'talentpool_ephemeral_cache';
 
 const EMPTY_STATS: CandidateStats = {
   total: 0,
@@ -106,21 +120,37 @@ export default function DashboardPage() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
+  const [isEphemeral, setIsEphemeral] = useState(false);
 
   // Bulk selection state
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [bulkWorking, setBulkWorking] = useState(false);
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
 
-  const deletedIdsRef = useRef<Set<number>>(new Set());
   const debouncedFilters = useDebounce(filters, 300);
+
+  // Helper to apply full pool updates immediately in ephemeral serverless mode
+  const applyEphemeralPool = useCallback(
+    (pool: Candidate[], activeFilters: FilterParams) => {
+      saveCachedCandidates(pool);
+      setStats(computeCandidateStats(pool));
+      setCandidates(filterAndSortCandidates(pool, activeFilters));
+    },
+    []
+  );
 
   // Fetch runtime environment status once
   useEffect(() => {
     fetch('/api/health')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (data?.system) setSystemInfo(data.system as SystemInfo);
+        if (data?.system) {
+          const sys = data.system as SystemInfo;
+          setSystemInfo(sys);
+          if (sys.storage === 'serverless-ephemeral') {
+            setIsEphemeral(true);
+          }
+        }
       })
       .catch(() => {
         // Non-critical
@@ -134,50 +164,43 @@ export default function DashboardPage() {
       const res = await fetch(`/api/candidates?${params.toString()}`, {
         cache: 'no-store',
       });
-      const data = await safeReadJson<{ candidates?: Candidate[]; stats?: CandidateStats }>(res);
+      const data = await safeReadJson<{
+        candidates?: Candidate[];
+        stats?: CandidateStats;
+        storage?: SystemInfo['storage'];
+      }>(res);
       if (!res.ok) throw new Error(data.error || 'Adaylar yüklenemedi.');
 
       const serverList: Candidate[] = Array.isArray(data.candidates) ? data.candidates : [];
+      const ephemeralMode =
+        data.storage === 'serverless-ephemeral' ||
+        systemInfo?.storage === 'serverless-ephemeral';
 
-      if (systemInfo?.storage === 'serverless-ephemeral' && countActiveFilters(debouncedFilters) === 0) {
-        // Merge only in ephemeral serverless mode without Turso, excluding deleted items
-        let cached: Candidate[] = [];
-        try {
-          const raw = localStorage.getItem(STORAGE_KEY);
-          if (raw) {
-            const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed)) cached = parsed;
-          }
-        } catch {
-          // ignore
-        }
-        const map = new Map<number, Candidate>();
-        cached.forEach((c) => {
-          if (!deletedIdsRef.current.has(c.id)) map.set(c.id, c);
-        });
-        serverList.forEach((c) => {
-          if (!deletedIdsRef.current.has(c.id)) map.set(c.id, c);
-        });
-        const merged = Array.from(map.values());
-        setCandidates(merged);
-        try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
-        } catch {
-          // ignore
-        }
+      if (ephemeralMode) {
+        setIsEphemeral(true);
+        const deletedIds = loadDeletedIds();
+        const cached = loadCachedCandidates();
+        const merged = mergeCandidates(cached, serverList, deletedIds);
+        applyEphemeralPool(merged, debouncedFilters);
       } else {
         setCandidates(serverList);
-      }
-
-      if (data.stats) {
-        setStats(data.stats);
+        if (data.stats) {
+          setStats(data.stats);
+        } else {
+          setStats(computeCandidateStats(serverList));
+        }
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Adaylar yüklenemedi.');
+      if (isEphemeral) {
+        const cached = loadCachedCandidates();
+        applyEphemeralPool(cached, debouncedFilters);
+      } else {
+        toast.error(err instanceof Error ? err.message : 'Adaylar yüklenemedi.');
+      }
     } finally {
       setLoading(false);
     }
-  }, [debouncedFilters, systemInfo?.storage]);
+  }, [debouncedFilters, systemInfo?.storage, isEphemeral, applyEphemeralPool]);
 
   useEffect(() => {
     fetchCandidates();
@@ -197,16 +220,31 @@ export default function DashboardPage() {
   }, [candidates]);
 
   const handleUploadSuccess = (newCandidates: Candidate[]) => {
-    if (systemInfo?.storage === 'serverless-ephemeral' && newCandidates.length > 0) {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        const existing: Candidate[] = raw ? JSON.parse(raw) : [];
-        const map = new Map<number, Candidate>();
-        existing.forEach((c) => map.set(c.id, c));
-        newCandidates.forEach((c) => map.set(c.id, c));
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(Array.from(map.values())));
-      } catch {
-        // ignore
+    if (newCandidates.length > 0) {
+      if (isEphemeral) {
+        const deletedIds = loadDeletedIds();
+        const merged = mergeCandidates(loadCachedCandidates(), newCandidates, deletedIds);
+        applyEphemeralPool(merged, filters);
+      } else {
+        // Optimistically update visible list & stats immediately before server refetch completes
+        setCandidates((prev) => {
+          const map = new Map<number, Candidate>();
+          prev.forEach((c) => map.set(c.id, c));
+          newCandidates.forEach((c) => map.set(c.id, c));
+          return filterAndSortCandidates(Array.from(map.values()), filters);
+        });
+        setStats((prev) => ({
+          ...prev,
+          total: prev.total + newCandidates.length,
+          new: prev.new + newCandidates.filter((c) => c.status === 'Yeni').length,
+          reviewed: prev.reviewed + newCandidates.filter((c) => c.status === 'İncelendi').length,
+          interview:
+            prev.interview +
+            newCandidates.filter((c) => c.status === 'Görüşme Planlandı').length,
+          offer: prev.offer + newCandidates.filter((c) => c.status === 'Teklif Yapıldı').length,
+          rejected:
+            prev.rejected + newCandidates.filter((c) => c.status === 'Reddedildi').length,
+        }));
       }
     }
     fetchCandidates();
@@ -218,35 +256,50 @@ export default function DashboardPage() {
 
   const handleCandidateUpdated = (updatedCandidate?: Candidate) => {
     if (updatedCandidate) {
-      setCandidates((prev) =>
-        prev.map((c) => (c.id === updatedCandidate.id ? updatedCandidate : c))
-      );
+      if (isEphemeral) {
+        const currentPool = loadCachedCandidates();
+        const exists = currentPool.some((c) => c.id === updatedCandidate.id);
+        const nextPool = exists
+          ? currentPool.map((c) => (c.id === updatedCandidate.id ? updatedCandidate : c))
+          : [updatedCandidate, ...currentPool];
+        applyEphemeralPool(nextPool, filters);
+      } else {
+        setCandidates((prev) =>
+          prev.map((c) => (c.id === updatedCandidate.id ? updatedCandidate : c))
+        );
+      }
     }
     fetchCandidates();
   };
 
   const handleCandidateDeleted = (deletedId: number) => {
-    deletedIdsRef.current.add(deletedId);
+    addDeletedIds([deletedId]);
+    deleteCachedNotes([deletedId]);
+    void deleteLocalCVFiles([deletedId]);
     setSelectedId(null);
-    setCandidates((prev) => prev.filter((c) => c.id !== deletedId));
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed: Candidate[] = JSON.parse(raw);
-        localStorage.setItem(
-          STORAGE_KEY,
-          JSON.stringify(parsed.filter((c) => c.id !== deletedId))
-        );
-      }
-    } catch {
-      // ignore
+
+    if (isEphemeral) {
+      const nextPool = loadCachedCandidates().filter((c) => c.id !== deletedId);
+      applyEphemeralPool(nextPool, filters);
+    } else {
+      setCandidates((prev) => prev.filter((c) => c.id !== deletedId));
     }
     fetchCandidates();
   };
 
   const handleQuickStatusChange = async (id: number, status: CandidateStatus) => {
     const previous = candidates;
-    setCandidates((prev) => prev.map((c) => (c.id === id ? { ...c, status } : c)));
+    const previousPool = isEphemeral ? loadCachedCandidates() : [];
+    const nowIso = new Date().toISOString();
+
+    if (isEphemeral) {
+      const nextPool = previousPool.map((c) =>
+        c.id === id ? { ...c, status, updated_at: nowIso } : c
+      );
+      applyEphemeralPool(nextPool, filters);
+    } else {
+      setCandidates((prev) => prev.map((c) => (c.id === id ? { ...c, status } : c)));
+    }
 
     try {
       const res = await fetch(`/api/candidates/${id}`, {
@@ -255,11 +308,18 @@ export default function DashboardPage() {
         body: JSON.stringify({ status }),
       });
       const data = await safeReadJson(res);
-      if (!res.ok) throw new Error(data.error || 'Durum güncellenemedi.');
-      toast.success(`Durum güncellendi: ${status}`);
-      fetchCandidates();
+      if (res.ok || (isEphemeral && res.status === 404)) {
+        toast.success(`Durum güncellendi: ${status}`);
+        if (!isEphemeral) fetchCandidates();
+        return;
+      }
+      throw new Error(data.error || 'Durum güncellenemedi.');
     } catch (err) {
-      setCandidates(previous);
+      if (isEphemeral) {
+        applyEphemeralPool(previousPool, filters);
+      } else {
+        setCandidates(previous);
+      }
       toast.error(err instanceof Error ? err.message : 'Durum güncellenemedi.');
     }
   };
@@ -286,21 +346,36 @@ export default function DashboardPage() {
   const handleBulkStatus = async (status: CandidateStatus) => {
     if (selectedIds.size === 0) return;
     setBulkWorking(true);
+    const ids = Array.from(selectedIds);
+    const idSet = new Set(ids);
+
     try {
       const res = await fetch('/api/candidates', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'update_status',
-          ids: Array.from(selectedIds),
+          ids,
           status,
         }),
       });
       const data = await safeReadJson<{ updatedCount?: number }>(res);
-      if (!res.ok) throw new Error(data.error || 'Toplu güncelleme başarısız.');
-      toast.success(`${data.updatedCount ?? selectedIds.size} adayın durumu "${status}" yapıldı.`);
+      if (!res.ok && !isEphemeral) {
+        throw new Error(data.error || 'Toplu güncelleme başarısız.');
+      }
+
+      if (isEphemeral) {
+        const nowIso = new Date().toISOString();
+        const nextPool = loadCachedCandidates().map((c) =>
+          idSet.has(c.id) ? { ...c, status, updated_at: nowIso } : c
+        );
+        applyEphemeralPool(nextPool, filters);
+      } else {
+        fetchCandidates();
+      }
+
+      toast.success(`${ids.length} adayın durumu "${status}" yapıldı.`);
       setSelectedIds(new Set());
-      fetchCandidates();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Toplu işlem başarısız.');
     } finally {
@@ -312,6 +387,8 @@ export default function DashboardPage() {
     if (selectedIds.size === 0) return;
     setBulkWorking(true);
     const ids = Array.from(selectedIds);
+    const idSet = new Set(ids);
+
     try {
       const res = await fetch('/api/candidates', {
         method: 'PATCH',
@@ -319,12 +396,24 @@ export default function DashboardPage() {
         body: JSON.stringify({ action: 'delete', ids }),
       });
       const data = await safeReadJson<{ deletedCount?: number }>(res);
-      if (!res.ok) throw new Error(data.error || 'Toplu silme başarısız.');
-      ids.forEach((id) => deletedIdsRef.current.add(id));
-      toast.success(`${data.deletedCount ?? ids.length} aday silindi.`);
+      if (!res.ok && !isEphemeral) {
+        throw new Error(data.error || 'Toplu silme başarısız.');
+      }
+
+      addDeletedIds(ids);
+      deleteCachedNotes(ids);
+      void deleteLocalCVFiles(ids);
+
+      if (isEphemeral) {
+        const nextPool = loadCachedCandidates().filter((c) => !idSet.has(c.id));
+        applyEphemeralPool(nextPool, filters);
+      } else {
+        fetchCandidates();
+      }
+
+      toast.success(`${ids.length} aday silindi.`);
       setSelectedIds(new Set());
       setConfirmBulkDelete(false);
-      fetchCandidates();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Toplu silme başarısız.');
     } finally {
@@ -333,8 +422,15 @@ export default function DashboardPage() {
   };
 
   const handleExportCSV = () => {
-    const params = buildQueryParams(debouncedFilters);
-    window.open(`/api/candidates/export?${params.toString()}`, '_blank');
+    if (candidates.length === 0) {
+      toast.error('Dışa aktarılacak aday bulunmuyor.');
+      return;
+    }
+    const csv = candidatesToCSV(candidates);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const today = new Date().toISOString().slice(0, 10);
+    triggerBlobDownload(blob, `talentpool-adaylar-${today}.csv`);
+    toast.success(`${candidates.length} aday CSV olarak indirildi.`);
   };
 
   const activeFilterCount = countActiveFilters(filters);
@@ -911,6 +1007,7 @@ export default function DashboardPage() {
         <CandidateModal
           candidateId={selectedId}
           initialCandidate={candidates.find((c) => c.id === selectedId) || null}
+          isEphemeral={isEphemeral}
           onClose={() => setSelectedId(null)}
           onUpdate={handleCandidateUpdated}
           onDelete={handleCandidateDeleted}

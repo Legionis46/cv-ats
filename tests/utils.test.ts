@@ -127,4 +127,57 @@ describe('utils', () => {
     expect(sortCandidates(list, 'rating_desc').map((c) => c.id)).toEqual([2, 3, 1]);
     expect(sortCandidates(list, 'name_asc').map((c) => c.name)).toEqual(['Ahmet', 'Çiğdem', 'Zeynep']);
   });
+
+  it('computes accurate pipeline stats and merges ephemeral candidates without zombies', async () => {
+    const { computeCandidateStats } = await import('@/lib/utils');
+    const { mergeCandidates } = await import('@/lib/client-store');
+
+    const mk = (id: number, status: Candidate['status'], updated: string): Candidate => ({
+      id,
+      name: `Aday ${id}`,
+      email: null,
+      phone: null,
+      location: null,
+      university: null,
+      department: null,
+      graduation_year: null,
+      skills: [],
+      experience_years: 1,
+      last_position: null,
+      last_company: null,
+      languages: [],
+      summary: null,
+      status,
+      rating: null,
+      linkedin_url: null,
+      portfolio_url: null,
+      raw_text: null,
+      file_path: null,
+      file_name: null,
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: updated,
+    });
+
+    const local = [
+      mk(101, 'Yeni', '2026-01-02T00:00:00.000Z'),
+      mk(102, 'Görüşme Planlandı', '2026-01-03T00:00:00.000Z'),
+    ];
+    const server = [
+      mk(102, 'Yeni', '2026-01-01T00:00:00.000Z'), // stale server copy
+      mk(103, 'Teklif Yapıldı', '2026-01-04T00:00:00.000Z'),
+    ];
+    const merged = mergeCandidates(local, server, new Set([101]));
+    expect(merged.map((c) => c.id).sort()).toEqual([102, 103]);
+    expect(merged.find((c) => c.id === 102)?.status).toBe('Görüşme Planlandı');
+
+    const stats = computeCandidateStats(merged);
+    expect(stats).toEqual({
+      total: 2,
+      new: 0,
+      reviewed: 0,
+      interview: 1,
+      offer: 1,
+      rejected: 0,
+    });
+  });
 });

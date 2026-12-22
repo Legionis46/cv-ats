@@ -37,10 +37,17 @@ import {
 import { toast } from 'sonner';
 import NoteEditor from './NoteEditor';
 import StarRating from './StarRating';
+import {
+  getLocalCVFile,
+  loadCachedNotes,
+  saveCachedNotes,
+  triggerBlobDownload,
+} from '@/lib/client-store';
 
 interface Props {
   candidateId: number | null;
   initialCandidate?: Candidate | null;
+  isEphemeral?: boolean;
   onClose: () => void;
   onUpdate: (updatedCandidate?: Candidate) => void;
   onDelete: (deletedId: number) => void;
@@ -97,6 +104,7 @@ function toEditForm(c: Candidate): EditFormState {
 export default function CandidateModal({
   candidateId,
   initialCandidate,
+  isEphemeral = false,
   onClose,
   onUpdate,
   onDelete,
@@ -109,6 +117,7 @@ export default function CandidateModal({
   const [showStatusDrop, setShowStatusDrop] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [downloading, setDownloading] = useState(false);
 
   // Edit mode state
   const [isEditing, setIsEditing] = useState(false);
@@ -116,20 +125,22 @@ export default function CandidateModal({
   const [form, setForm] = useState<EditFormState | null>(null);
   const [skillInput, setSkillInput] = useState('');
 
-  // Preview mode toggle
+  // Preview mode & resolved PDF URL (works with both server and IndexedDB!)
   const [previewMode, setPreviewMode] = useState<'document' | 'text'>('document');
+  const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string | null>(null);
 
   const statusDropRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setCandidate(initialCandidate || null);
-    setNotes([]);
+    setNotes(candidateId && isEphemeral ? loadCachedNotes(candidateId) : []);
     setIsEditing(false);
     setConfirmDelete(false);
     setTab('profile');
     setPreviewMode('document');
+    setPdfPreviewUrl(null);
     setLoading(!initialCandidate);
-  }, [candidateId, initialCandidate]);
+  }, [candidateId, initialCandidate, isEphemeral]);
 
   const fetchCandidateDetails = useCallback(async () => {
     if (!candidateId) return;
@@ -138,22 +149,100 @@ export default function CandidateModal({
       const data = await safeReadJson<{ candidate?: Candidate; notes?: Note[] }>(res);
       if (res.ok) {
         if (data.candidate) setCandidate(data.candidate);
-        setNotes(Array.isArray(data.notes) ? data.notes : []);
+        const serverNotes = Array.isArray(data.notes) ? data.notes : [];
+        if (isEphemeral) {
+          const cached = loadCachedNotes(candidateId);
+          const mergedMap = new Map<number, Note>();
+          cached.forEach((n) => mergedMap.set(n.id, n));
+          serverNotes.forEach((n) => mergedMap.set(n.id, n));
+          const merged = Array.from(mergedMap.values()).sort(
+            (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+          );
+          setNotes(merged);
+          saveCachedNotes(candidateId, merged);
+        } else {
+          setNotes(serverNotes);
+        }
+      } else if (isEphemeral) {
+        setNotes(loadCachedNotes(candidateId));
       } else if (!initialCandidate) {
         toast.error(data.error || 'Aday detayları yüklenemedi.');
       }
     } catch {
-      if (!initialCandidate) {
+      if (isEphemeral) {
+        setNotes(loadCachedNotes(candidateId));
+      } else if (!initialCandidate) {
         toast.error('Aday detayları yüklenemedi.');
       }
     } finally {
       setLoading(false);
     }
-  }, [candidateId, initialCandidate]);
+  }, [candidateId, initialCandidate, isEphemeral]);
 
   useEffect(() => {
     fetchCandidateDetails();
   }, [fetchCandidateDetails]);
+
+  const isPdfFile = Boolean(
+    candidate?.file_name?.toLowerCase().endsWith('.pdf') ||
+      candidate?.file_path?.toLowerCase().endsWith('.pdf')
+  );
+
+  // Resolve inline PDF preview URL (IndexedDB -> remote URL -> server API)
+  useEffect(() => {
+    if (tab !== 'preview' || !candidate || !isPdfFile) return;
+
+    let cancelled = false;
+    let createdObjectUrl: string | null = null;
+
+    async function resolvePreview() {
+      if (!candidate) return;
+
+      // 1. Check remote cloud URL (e.g. Vercel Blob)
+      if (
+        candidate.file_path &&
+        (candidate.file_path.startsWith('http://') || candidate.file_path.startsWith('https://'))
+      ) {
+        if (!cancelled) setPdfPreviewUrl(candidate.file_path);
+        return;
+      }
+
+      // 2. Check IndexedDB cached original PDF first (instant & works on stateless serverless)
+      const localFile = await getLocalCVFile(candidate.id);
+      if (localFile && !cancelled) {
+        createdObjectUrl = URL.createObjectURL(localFile.blob);
+        setPdfPreviewUrl(createdObjectUrl);
+        return;
+      }
+
+      // 3. Fall back to server file endpoint
+      if (candidate.file_path) {
+        try {
+          const res = await fetch(`/api/candidates/${candidate.id}/file?inline=1`);
+          if (res.ok && !cancelled) {
+            const blob = await res.blob();
+            createdObjectUrl = URL.createObjectURL(blob);
+            setPdfPreviewUrl(createdObjectUrl);
+            return;
+          }
+        } catch {
+          // fall through to extracted text
+        }
+      }
+
+      if (!cancelled) {
+        setPdfPreviewUrl(null);
+        if (candidate.raw_text) setPreviewMode('text');
+      }
+    }
+
+    resolvePreview();
+
+    return () => {
+      cancelled = true;
+      if (createdObjectUrl) URL.revokeObjectURL(createdObjectUrl);
+    };
+  }, [tab, candidate, isPdfFile]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -182,6 +271,84 @@ export default function CandidateModal({
     return () => document.removeEventListener('mousedown', onClickOutside);
   }, [showStatusDrop]);
 
+  const handleDownloadCV = async () => {
+    if (!candidate) return;
+    setDownloading(true);
+    const fallbackName = candidate.file_name || `${candidate.name.replace(/\s+/g, '_')}_CV.pdf`;
+
+    try {
+      // 1. Remote URL (Vercel Blob)
+      if (
+        candidate.file_path &&
+        (candidate.file_path.startsWith('http://') || candidate.file_path.startsWith('https://'))
+      ) {
+        try {
+          const res = await fetch(candidate.file_path);
+          if (res.ok) {
+            const blob = await res.blob();
+            triggerBlobDownload(blob, fallbackName);
+            return;
+          }
+        } catch {
+          window.open(candidate.file_path, '_blank', 'noopener,noreferrer');
+          return;
+        }
+      }
+
+      // 2. Try server file route
+      if (candidate.file_path) {
+        try {
+          const res = await fetch(`/api/candidates/${candidate.id}/file`);
+          if (res.ok) {
+            const blob = await res.blob();
+            triggerBlobDownload(blob, fallbackName);
+            return;
+          }
+        } catch {
+          // Fall through to IndexedDB
+        }
+      }
+
+      // 3. Try local IndexedDB original file (works on stateless Vercel serverless!)
+      const localFile = await getLocalCVFile(candidate.id);
+      if (localFile) {
+        triggerBlobDownload(localFile.blob, localFile.fileName || fallbackName);
+        return;
+      }
+
+      // 4. Last-resort fallback: download extracted CV text if available
+      if (candidate.raw_text) {
+        const txtBlob = new Blob([candidate.raw_text], { type: 'text/plain;charset=utf-8' });
+        const txtName = `${candidate.name.replace(/\s+/g, '_')}_CV.txt`;
+        triggerBlobDownload(txtBlob, txtName);
+        toast.info('Orijinal dosya geçici depolamada bulunamadı; çıkarılan CV metni indirildi.');
+        return;
+      }
+
+      toast.error('CV dosyası bulunamadı. Lütfen CV dosyasını tekrar yükleyin.');
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  const handleOpenPreviewTab = async () => {
+    if (!candidate) return;
+    if (pdfPreviewUrl) {
+      window.open(pdfPreviewUrl, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    const localFile = await getLocalCVFile(candidate.id);
+    if (localFile) {
+      const url = URL.createObjectURL(localFile.blob);
+      window.open(url, '_blank', 'noopener,noreferrer');
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      return;
+    }
+    if (candidate.file_path) {
+      window.open(`/api/candidates/${candidate.id}/file?inline=1`, '_blank', 'noopener,noreferrer');
+    }
+  };
+
   const updateStatus = async (status: CandidateStatus) => {
     if (!candidate || candidate.status === status) {
       setShowStatusDrop(false);
@@ -201,12 +368,18 @@ export default function CandidateModal({
         body: JSON.stringify({ status }),
       });
       const data = await safeReadJson<{ candidate?: Candidate }>(res);
-      if (!res.ok || !data.candidate) {
-        throw new Error(data.error || 'Durum güncellenemedi.');
+      if (res.ok && data.candidate) {
+        setCandidate(data.candidate);
+        onUpdate(data.candidate);
+        toast.success(`Durum güncellendi: ${status}`);
+        return;
       }
-      setCandidate(data.candidate);
-      onUpdate(data.candidate);
-      toast.success(`Durum güncellendi: ${status}`);
+      if (isEphemeral && res.status === 404) {
+        onUpdate(optimistic);
+        toast.success(`Durum güncellendi: ${status}`);
+        return;
+      }
+      throw new Error(data.error || 'Durum güncellenemedi.');
     } catch (err) {
       setCandidate(previous);
       toast.error(err instanceof Error ? err.message : 'Durum güncellenemedi.');
@@ -218,7 +391,8 @@ export default function CandidateModal({
   const updateRating = async (rating: number | null) => {
     if (!candidate) return;
     const previous = candidate;
-    setCandidate({ ...candidate, rating });
+    const optimistic = { ...candidate, rating, updated_at: new Date().toISOString() };
+    setCandidate(optimistic);
 
     try {
       const res = await fetch(`/api/candidates/${candidate.id}`, {
@@ -227,11 +401,16 @@ export default function CandidateModal({
         body: JSON.stringify({ rating }),
       });
       const data = await safeReadJson<{ candidate?: Candidate }>(res);
-      if (!res.ok || !data.candidate) {
-        throw new Error(data.error || 'Puan güncellenemedi.');
+      if (res.ok && data.candidate) {
+        setCandidate(data.candidate);
+        onUpdate(data.candidate);
+        return;
       }
-      setCandidate(data.candidate);
-      onUpdate(data.candidate);
+      if (isEphemeral && res.status === 404) {
+        onUpdate(optimistic);
+        return;
+      }
+      throw new Error(data.error || 'Puan güncellenemedi.');
     } catch (err) {
       setCandidate(previous);
       toast.error(err instanceof Error ? err.message : 'Puan güncellenemedi.');
@@ -254,38 +433,52 @@ export default function CandidateModal({
       return;
     }
 
+    const payload = {
+      name: form.name.trim(),
+      email: form.email.trim() || null,
+      phone: form.phone.trim() || null,
+      location: form.location.trim() || null,
+      university: form.university.trim() || null,
+      department: form.department.trim() || null,
+      graduation_year: form.graduation_year.trim() || null,
+      experience_years: form.experience_years ? Number(form.experience_years) : 0,
+      last_position: form.last_position.trim() || null,
+      last_company: form.last_company.trim() || null,
+      skills: form.skills,
+      languages: form.languages.filter((l) => l.language.trim()),
+      summary: form.summary.trim() || null,
+      linkedin_url: form.linkedin_url.trim() || null,
+      portfolio_url: form.portfolio_url.trim() || null,
+    };
+
     setSavingEdit(true);
     try {
       const res = await fetch(`/api/candidates/${candidate.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: form.name.trim(),
-          email: form.email.trim() || null,
-          phone: form.phone.trim() || null,
-          location: form.location.trim() || null,
-          university: form.university.trim() || null,
-          department: form.department.trim() || null,
-          graduation_year: form.graduation_year.trim() || null,
-          experience_years: form.experience_years ? Number(form.experience_years) : 0,
-          last_position: form.last_position.trim() || null,
-          last_company: form.last_company.trim() || null,
-          skills: form.skills,
-          languages: form.languages.filter((l) => l.language.trim()),
-          summary: form.summary.trim() || null,
-          linkedin_url: form.linkedin_url.trim() || null,
-          portfolio_url: form.portfolio_url.trim() || null,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await safeReadJson<{ candidate?: Candidate }>(res);
-      if (!res.ok || !data.candidate) {
-        throw new Error(data.error || 'Profil güncellenemedi.');
+      if (res.ok && data.candidate) {
+        setCandidate(data.candidate);
+        onUpdate(data.candidate);
+        setIsEditing(false);
+        toast.success('Aday profili güncellendi.');
+        return;
       }
-
-      setCandidate(data.candidate);
-      onUpdate(data.candidate);
-      setIsEditing(false);
-      toast.success('Aday profili güncellendi.');
+      if (isEphemeral && res.status === 404) {
+        const localUpdated: Candidate = {
+          ...candidate,
+          ...payload,
+          updated_at: new Date().toISOString(),
+        };
+        setCandidate(localUpdated);
+        onUpdate(localUpdated);
+        setIsEditing(false);
+        toast.success('Aday profili güncellendi.');
+        return;
+      }
+      throw new Error(data.error || 'Profil güncellenemedi.');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Profil güncellenemedi.');
     } finally {
@@ -299,10 +492,13 @@ export default function CandidateModal({
     try {
       const res = await fetch(`/api/candidates/${candidate.id}`, { method: 'DELETE' });
       const data = await safeReadJson(res);
-      if (!res.ok) throw new Error(data.error || 'Silinemedi.');
-      toast.success(`"${candidate.name}" silindi.`);
-      onDelete(candidate.id);
-      onClose();
+      if (res.ok || (isEphemeral && res.status === 404)) {
+        toast.success(`"${candidate.name}" silindi.`);
+        onDelete(candidate.id);
+        onClose();
+        return;
+      }
+      throw new Error(data.error || 'Silinemedi.');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Aday silinemedi.');
     } finally {
@@ -313,6 +509,9 @@ export default function CandidateModal({
   const handleNotesChange = (updatedNotes: Note[]) => {
     setNotes(updatedNotes);
     if (candidate) {
+      if (isEphemeral) {
+        saveCachedNotes(candidate.id, updatedNotes);
+      }
       const next = { ...candidate, note_count: updatedNotes.length };
       setCandidate(next);
       onUpdate(next);
@@ -330,11 +529,6 @@ export default function CandidateModal({
   };
 
   if (!candidateId) return null;
-
-  const isPdfFile = Boolean(
-    candidate?.file_name?.toLowerCase().endsWith('.pdf') ||
-      candidate?.file_path?.toLowerCase().endsWith('.pdf')
-  );
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4">
@@ -445,16 +639,18 @@ export default function CandidateModal({
                   )}
 
                   {/* Download CV */}
-                  {candidate.file_path && (
-                    <a
-                      href={`/api/candidates/${candidate.id}/file`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-1.5 px-3 py-1.5 bg-white/10 hover:bg-white/20 rounded-lg text-sm font-medium text-white transition-colors"
+                  {(candidate.file_path || candidate.file_name || candidate.raw_text) && (
+                    <button
+                      type="button"
+                      onClick={handleDownloadCV}
+                      disabled={downloading}
+                      className="flex items-center gap-1.5 px-3 py-1.5 bg-white/10 hover:bg-white/20 rounded-lg text-sm font-medium text-white transition-colors disabled:opacity-60"
                     >
                       <Download className="w-4 h-4" />
-                      <span className="hidden sm:inline">CV İndir</span>
-                    </a>
+                      <span className="hidden sm:inline">
+                        {downloading ? 'İndiriliyor...' : 'CV İndir'}
+                      </span>
+                    </button>
                   )}
 
                   <button
@@ -969,15 +1165,15 @@ export default function CandidateModal({
                           <Eye className="w-4 h-4" />
                           Önizle
                         </button>
-                        <a
-                          href={`/api/candidates/${candidate.id}/file`}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                        <button
+                          type="button"
+                          onClick={handleDownloadCV}
+                          disabled={downloading}
                           className="btn-primary flex items-center gap-1.5 text-sm py-1.5"
                         >
                           <Download className="w-4 h-4" />
-                          İndir
-                        </a>
+                          {downloading ? 'İndiriliyor...' : 'İndir'}
+                        </button>
                       </div>
                     </div>
                   )}
@@ -988,7 +1184,7 @@ export default function CandidateModal({
                 <div className="space-y-4">
                   <div className="flex items-center justify-between flex-wrap gap-2">
                     <div className="flex items-center gap-2">
-                      {isPdfFile && candidate.file_path && (
+                      {isPdfFile && pdfPreviewUrl && (
                         <div className="inline-flex border border-slate-200 rounded-lg overflow-hidden text-xs font-medium">
                           <button
                             type="button"
@@ -1020,34 +1216,35 @@ export default function CandidateModal({
                         </span>
                       )}
                     </div>
-                    {candidate.file_path && (
+                    {(candidate.file_path || candidate.file_name || candidate.raw_text) && (
                       <div className="flex items-center gap-2">
-                        <a
-                          href={`/api/candidates/${candidate.id}/file?inline=1`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="btn-secondary text-xs py-1.5 px-3 inline-flex items-center gap-1.5"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          Yeni Sekmede Aç
-                        </a>
-                        <a
-                          href={`/api/candidates/${candidate.id}/file`}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                        {isPdfFile && pdfPreviewUrl && (
+                          <button
+                            type="button"
+                            onClick={handleOpenPreviewTab}
+                            className="btn-secondary text-xs py-1.5 px-3 inline-flex items-center gap-1.5"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            Yeni Sekmede Aç
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleDownloadCV}
+                          disabled={downloading}
                           className="btn-primary text-xs py-1.5 px-3 inline-flex items-center gap-1.5"
                         >
                           <Download className="w-3.5 h-3.5" />
-                          İndir
-                        </a>
+                          {downloading ? 'İndiriliyor...' : 'İndir'}
+                        </button>
                       </div>
                     )}
                   </div>
 
-                  {isPdfFile && candidate.file_path && previewMode === 'document' ? (
+                  {isPdfFile && pdfPreviewUrl && previewMode === 'document' ? (
                     <div className="border border-slate-200 rounded-xl overflow-hidden bg-slate-100 h-[55vh]">
                       <iframe
-                        src={`/api/candidates/${candidate.id}/file?inline=1`}
+                        src={pdfPreviewUrl}
                         title={`${candidate.name} CV Önizleme`}
                         className="w-full h-full"
                       />
@@ -1078,6 +1275,7 @@ export default function CandidateModal({
                 <NoteEditor
                   candidateId={candidate.id}
                   notes={notes}
+                  isEphemeral={isEphemeral}
                   onNotesChange={handleNotesChange}
                 />
               )}

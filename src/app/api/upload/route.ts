@@ -1,11 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createCandidate, getStorageBaseDir } from '@/lib/db';
+import { createCandidate, findCandidateByEmail } from '@/lib/db';
 import { extractTextFromBuffer, validateFileType } from '@/lib/parser';
 import { parseCV } from '@/lib/llm';
-
-function generateId(): string {
-  return Math.random().toString(36).substring(2) + Date.now().toString(36);
-}
+import { saveUploadedFile } from '@/lib/storage';
+import { ParsedCV } from '@/types';
 
 export const maxDuration = 60;
 
@@ -25,7 +23,7 @@ export async function POST(request: NextRequest) {
 
     if (!validateFileType(file.type, file.name)) {
       return NextResponse.json(
-        { error: 'Geçersiz dosya formatı. Sadece PDF veya DOCX kabul edilir.' },
+        { error: 'Geçersiz dosya formatı. Sadece PDF, DOCX, DOC veya TXT kabul edilir.' },
         { status: 400 }
       );
     }
@@ -37,7 +35,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Read file into Buffer (works everywhere)
     step = 'readBuffer';
     const fileBytes = await file.arrayBuffer();
     const buffer = Buffer.from(fileBytes);
@@ -49,7 +46,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Extract text — multiple fallback strategies, should not fail for valid files
     step = 'extractText';
     let text = '';
     let extractionFailed = false;
@@ -61,9 +57,8 @@ export async function POST(request: NextRequest) {
       extractionFailed = true;
     }
 
-    // Parse CV with AI or regex (even with partial text)
     step = 'parseCV';
-    let parsed;
+    let parsed: ParsedCV | null = null;
     if (text && text.trim().length > 10) {
       try {
         parsed = await parseCV(text);
@@ -73,43 +68,18 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // If extraction failed or parse gave nothing, use filename as name
-    const fileName = file.name.replace(/\.[^.]+$/, '').replace(/[-_]/g, ' ');
-    const candidateName = parsed?.name && parsed.name !== 'İsim Bulunamadı'
-      ? parsed.name
-      : fileName || 'İsimsiz Aday';
+    const baseFileName = file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ').trim();
+    const candidateName =
+      parsed?.name && parsed.name !== 'İsim Bulunamadı'
+        ? parsed.name
+        : baseFileName || 'İsimsiz Aday';
 
-    // Store the file
+    // Check for potential duplicate by email before saving
+    const duplicate = parsed?.email ? await findCandidateByEmail(parsed.email) : null;
+
     step = 'storeFile';
-    const ext = file.name.toLowerCase().endsWith('.docx') ? '.docx'
-      : file.name.toLowerCase().endsWith('.doc') ? '.doc' : '.pdf';
-    const uniqueFileName = `${generateId()}${ext}`;
-    let storedFilePath = uniqueFileName;
+    const storedFilePath = await saveUploadedFile(buffer, file.name, file.type);
 
-    if (process.env.BLOB_READ_WRITE_TOKEN) {
-      try {
-        const { put } = await import('@vercel/blob');
-        const blob = await put(`cvs/${uniqueFileName}`, buffer, {
-          access: 'public',
-          contentType: file.type || 'application/octet-stream',
-        });
-        storedFilePath = blob.url;
-      } catch (blobErr) {
-        console.warn('Vercel Blob failed:', blobErr);
-      }
-    } else {
-      try {
-        const { writeFile, mkdir } = await import('fs/promises');
-        const pathMod = await import('path');
-        const uploadsDir = pathMod.join(getStorageBaseDir(), 'uploads');
-        await mkdir(uploadsDir, { recursive: true });
-        await writeFile(pathMod.join(uploadsDir, uniqueFileName), buffer);
-      } catch (fsErr) {
-        console.warn('Local file save failed (non-critical):', fsErr);
-      }
-    }
-
-    // Save to database
     step = 'saveDB';
     const candidate = await createCandidate({
       name: candidateName,
@@ -125,23 +95,30 @@ export async function POST(request: NextRequest) {
       last_company: parsed?.last_company || null,
       languages: parsed?.languages || [],
       summary: extractionFailed
-        ? 'Dosya içeriği otomatik okunamadı. Detayları manuel olarak düzenleyebilirsiniz.'
-        : (parsed?.summary || null),
+        ? 'Dosya içeriği otomatik okunamadı. Detayları profil düzenleme alanından manuel olarak güncelleyebilirsiniz.'
+        : parsed?.summary || null,
       status: 'Yeni',
+      rating: null,
+      linkedin_url: parsed?.linkedin_url || null,
+      portfolio_url: parsed?.portfolio_url || null,
+      raw_text: text ? text.slice(0, 25000) : null,
       file_path: storedFilePath,
       file_name: file.name,
     });
 
     const message = extractionFailed
-      ? 'CV dosyası kaydedildi (içerik okunamadı, manuel düzenleme gerekebilir).'
-      : 'CV başarıyla yüklendi ve işlendi.';
+      ? 'CV dosyası kaydedildi (içerik otomatik okunamadı, profili düzenleyebilirsiniz).'
+      : duplicate
+        ? `CV yüklendi (Not: ${duplicate.email} e-postasıyla kayıtlı "${duplicate.name}" adayı zaten mevcut).`
+        : 'CV başarıyla yüklendi ve analiz edildi.';
 
     return NextResponse.json({
       success: true,
       message,
       candidate,
+      extractionFailed,
+      duplicateOf: duplicate ? { id: duplicate.id, name: duplicate.name } : null,
     });
-
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     console.error(`Upload error at [${step}]:`, msg);
